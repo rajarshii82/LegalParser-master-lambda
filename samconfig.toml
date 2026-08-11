@@ -1,0 +1,18 @@
+version = 0.1
+
+[default.global.parameters]
+region = "us-east-2"
+
+[default.build.parameters]
+use_container = true
+
+[default.deploy.parameters]
+guided = false
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "UploadBucketName=\"legaldoc-upload-dev-east2\" ChunkingBucketName=\"legal-chunking-json-upload-dev-east2\" CorsOrigins=\"https://feature-amplify-ready.d19c918citw9a2.amplifyapp.com,https://lexcompassai.com,https://www.lexcompassai.com\" CognitoRegion=\"us-east-1\" CognitoUserPoolId=\"us-east-1_aGxVQx0Bj\" CognitoAppClientId=\"6uhes7qvg1njhckigephhvkm0m\""
+stack_name = "LegalParser-master-lambda"
+resolve_s3 = true
+s3_prefix = "LegalParser-master-lambda"
+confirm_changeset = true
+disable_rollback = true
+image_repositories = []

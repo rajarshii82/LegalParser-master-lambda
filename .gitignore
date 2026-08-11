@@ -1,0 +1,26 @@
+# Python virtual environment
+.venv/
+
+# Optional: ignore all common virtual environments
+venv/
+env/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE files (optional)
+.vscode/
+.idea/
+
+# Environment variables
+.env
+
+# AWS SAM build artifacts
+.aws-sam/
+
+# macOS / Windows
+.DS_Store
+Thumbs.db

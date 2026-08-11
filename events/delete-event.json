@@ -1,0 +1,17 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /DeleteFilesAndProjs",
+  "rawPath": "/DeleteFilesAndProjs",
+  "headers": {
+    "authorization": "Bearer replace-with-cognito-jwt",
+    "content-type": "application/json"
+  },
+  "requestContext": {
+    "http": {
+      "method": "POST",
+      "path": "/DeleteFilesAndProjs"
+    }
+  },
+  "body": "{\"project_name\":\"project-name\",\"filename\":\"document.pdf\"}",
+  "isBase64Encoded": false
+}

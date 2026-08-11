@@ -1,0 +1,598 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Legal document parser Lambda services.
+
+Globals:
+  Function:
+    Architectures:
+      - x86_64
+    MemorySize: 1024
+    Timeout: 120
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+
+Parameters:
+  UploadBucketName:
+    Type: String
+    Default: legaldoc-upload-dev-east2
+  ChunkingBucketName:
+    Type: String
+    Default: legal-chunking-json-upload-dev-east2
+  PostgresUrl:
+    Type: String
+    Default: ""
+    NoEcho: true
+  CorsOrigins:
+    Type: String
+    Default: "http://localhost:3000,http://localhost:5173,https://feature-amplify-ready.d19c918citw9a2.amplifyapp.com,https://lexcompassai.com,https://www.lexcompassai.com"
+  CognitoRegion:
+    Type: String
+    Default: us-east-2
+  CognitoUserPoolId:
+    Type: String
+    Default: ""
+  CognitoAppClientId:
+    Type: String
+    Default: ""
+  WebSocketEventQueueArn:
+    Type: String
+    Default: arn:aws:sqs:us-east-2:361769587446:WbSocketEventQue
+  RiskAndRedLiningQueueArn:
+    Type: String
+    Default: arn:aws:sqs:us-east-2:361769587446:RiskAndRedLiningQue
+  RiskAndRedLiningQueueUrl:
+    Type: String
+    Default: https://sqs.us-east-2.amazonaws.com/361769587446/RiskAndRedLiningQue
+
+Resources:
+  LegalParserHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${CognitoRegion}.amazonaws.com/${CognitoUserPoolId}"
+              audience:
+                - !Ref CognitoAppClientId
+      CorsConfiguration:
+        AllowCredentials: true
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+          - Accept
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+        AllowOrigins:
+          - http://localhost:3000
+          - http://localhost:5173
+          - https://feature-amplify-ready.d19c918citw9a2.amplifyapp.com
+          - https://lexcompassai.com
+          - https://www.lexcompassai.com
+
+  LegalParserWebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-websocket"
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: "$request.body.action"
+
+  ConnectLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/ConnectLambda
+      Runtime: python3.11
+      Handler: ConnectLambda.handler
+      MemorySize: 256
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          COGNITO_REGION: !Ref CognitoRegion
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+
+  DisconnectLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/DisconnectLambda
+      Runtime: python3.11
+      Handler: DisconnectLambda.handler
+      MemorySize: 256
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+
+  NotificationLambda:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - LegalParserWebSocketStage
+    Properties:
+      CodeUri: lambda/NotificationLambda
+      Runtime: python3.11
+      Handler: NotificationLambda.handler
+      MemorySize: 512
+      Timeout: 120
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          WEBSOCKET_API_ENDPOINT: !Sub "https://${LegalParserWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+                - sqs:ChangeMessageVisibility
+              Resource: !Ref WebSocketEventQueueArn
+            - Effect: Allow
+              Action:
+                - execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${LegalParserWebSocketApi}/prod/POST/@connections/*"
+      Events:
+        WebSocketEventQueue:
+          Type: SQS
+          Properties:
+            Queue: !Ref WebSocketEventQueueArn
+            BatchSize: 10
+
+  ContractMetadataUserConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/ContractMetadataUserConfirmation
+      Runtime: python3.11
+      Handler: ContractMetadataUserConfirmation.handler
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          CORS_ORIGINS: !Ref CorsOrigins
+          RISK_AND_REDLINING_QUEUE_URL: !Ref RiskAndRedLiningQueueUrl
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !Ref RiskAndRedLiningQueueArn
+      Events:
+        ContractMetadataUserConfirmationGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /contractMetadataUserConfirmation
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ContractMetadataUserConfirmationPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /contractMetadataUserConfirmation
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  RiskRetrievalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/RiskRetrieval
+      Runtime: python3.11
+      Handler: RiskRetrieval.handler
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          CORS_ORIGINS: !Ref CorsOrigins
+      Events:
+        RiskRetrievalGetCamel:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /riskRetrieval
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        RiskRetrievalGetPascal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /RiskRetrieval
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        RiskRetrievalGetKebab:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /risk-retrieval
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  ConnectLambdaIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref LegalParserWebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri: !Sub
+        - "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations"
+        - FunctionArn: !GetAtt ConnectLambda.Arn
+
+  DisconnectLambdaIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref LegalParserWebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri: !Sub
+        - "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations"
+        - FunctionArn: !GetAtt DisconnectLambda.Arn
+
+  ConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LegalParserWebSocketApi
+      RouteKey: "$connect"
+      Target: !Sub "integrations/${ConnectLambdaIntegration}"
+
+  DisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref LegalParserWebSocketApi
+      RouteKey: "$disconnect"
+      Target: !Sub "integrations/${DisconnectLambdaIntegration}"
+
+  LegalParserWebSocketStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref LegalParserWebSocketApi
+      StageName: prod
+      AutoDeploy: true
+
+  ConnectLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ConnectLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${LegalParserWebSocketApi}/*/$connect"
+
+  DisconnectLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DisconnectLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${LegalParserWebSocketApi}/*/$disconnect"
+
+  ProjectStructureMaintenanceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/ProjectStructureMaintenanceAPI
+      Runtime: python3.11
+      Handler: main.handler
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          COGNITO_REGION: !Ref CognitoRegion
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+      Events:
+        LoginApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /login
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ProjectsApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /projects
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        FilesApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /files
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        HealthApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  UploadValidationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/UploadValidationApi
+      Runtime: python3.11
+      Handler: main.handler
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          COGNITO_REGION: !Ref CognitoRegion
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+          S3_BUCKET: !Ref UploadBucketName
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref UploadBucketName
+      Events:
+        PresignedUrlApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /presigned-url
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  DeleteFilesAndProjsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/DeleteFilesAndProjs
+      Runtime: python3.11
+      Handler: DeleteFilesAndProjs.handler
+      MemorySize: 1024
+      Timeout: 120
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          CORS_ORIGINS: !Ref CorsOrigins
+          COGNITO_REGION: !Ref CognitoRegion
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+          S3_UPLOAD_BUCKET: !Ref UploadBucketName
+          S3_CHUNKING_BUCKET: !Ref ChunkingBucketName
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref UploadBucketName
+        - S3CrudPolicy:
+            BucketName: !Ref ChunkingBucketName
+      Events:
+        DeleteFilesAndProjsPostPascal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /DeleteFilesAndProjs
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsDeletePascal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /DeleteFilesAndProjs
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsPostPascalFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /DeleteFilesAndProjs/{filename}
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsDeletePascalFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /DeleteFilesAndProjs/{filename}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsPostLower:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /deletefilesandprojs
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsDeleteLower:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /deletefilesandprojs
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsPostLowerFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /deletefilesandprojs/{filename}
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsDeleteLowerFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /deletefilesandprojs/{filename}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsPostKebab:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /delete-files-and-projs
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsDeleteKebab:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /delete-files-and-projs
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsPostKebabFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /delete-files-and-projs/{filename}
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DeleteFilesAndProjsDeleteKebabFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /delete-files-and-projs/{filename}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  DbStatusUpdateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/DbStatusUpdate
+      Runtime: python3.11
+      Handler: DbStatusUpdate.handler
+      MemorySize: 1024
+      Timeout: 120
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          CORS_ORIGINS: !Ref CorsOrigins
+          COGNITO_REGION: !Ref CognitoRegion
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+      Events:
+        DbStatusUpdatePascal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /DbStatusUpdate
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DbStatusUpdatePascalFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /DbStatusUpdate/{filename}
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DbStatusUpdateLower:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /dbstatusupdate
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DbStatusUpdateLowerFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /dbstatusupdate/{filename}
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DbStatusUpdateKebab:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /db-status-update
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DbStatusUpdateKebabFile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /db-status-update/{filename}
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  FeedbackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/Feedback
+      Runtime: python3.11
+      Handler: Feedback.handler
+      MemorySize: 1024
+      Timeout: 120
+      Environment:
+        Variables:
+          CORS_ORIGINS: !Ref CorsOrigins
+          COGNITO_REGION: !Ref CognitoRegion
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID: !Ref CognitoAppClientId
+          FEEDBACK_EMAIL_TO: rajarshib13@gmail.com
+          FEEDBACK_EMAIL_FROM: rajarshib13@gmail.com
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: "*"
+      Events:
+        FeedbackPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /feedback
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+Outputs:
+  ApiBaseUrl:
+    Description: HTTP API base URL for the FastAPI endpoints.
+    Value: !Sub "https://${LegalParserHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  WebSocketApiUrl:
+    Description: WebSocket API URL.
+    Value: !Sub "wss://${LegalParserWebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  ConnectLambdaFunctionName:
+    Value: !Ref ConnectLambda
+  DisconnectLambdaFunctionName:
+    Value: !Ref DisconnectLambda
+  NotificationLambdaFunctionName:
+    Value: !Ref NotificationLambda
+  ContractMetadataUserConfirmationFunctionName:
+    Value: !Ref ContractMetadataUserConfirmationFunction
+  RiskRetrievalFunctionName:
+    Value: !Ref RiskRetrievalFunction
+  ProjectStructureMaintenanceFunctionName:
+    Value: !Ref ProjectStructureMaintenanceFunction
+  UploadValidationFunctionName:
+    Value: !Ref UploadValidationFunction
+  DeleteFilesAndProjsFunctionName:
+    Value: !Ref DeleteFilesAndProjsFunction
+  DbStatusUpdateFunctionName:
+    Value: !Ref DbStatusUpdateFunction
+  FeedbackFunctionName:
+    Value: !Ref FeedbackFunction

@@ -1,0 +1,5 @@
+fastapi
+pydantic>=1.10,<3
+mangum
+python-jose[cryptography]
+psycopg[binary]
