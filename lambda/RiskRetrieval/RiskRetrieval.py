@@ -70,6 +70,7 @@ class ClauseRiskReviewRow(BaseModel):
     recommendation: str | None
     redline_summary: str | None
     redlined_clause: str | None
+    diff_json: Any | None
     high_count: int | None
     medium_count: int | None
     low_count: int | None
@@ -219,12 +220,13 @@ def _row_to_model(row: tuple[Any, ...]) -> ClauseRiskReviewRow:
         recommendation=row[13],
         redline_summary=row[14],
         redlined_clause=row[15],
-        high_count=row[16],
-        medium_count=row[17],
-        low_count=row[18],
-        passed_count=row[19],
-        failed_count=row[20],
-        created_at=row[21],
+        diff_json=row[16],
+        high_count=row[17],
+        medium_count=row[18],
+        low_count=row[19],
+        passed_count=row[20],
+        failed_count=row[21],
+        created_at=row[22],
     )
 
 
@@ -348,6 +350,7 @@ def get_risk_retrieval(
                         crr.recommendation,
                         crr.redline_summary,
                         crr.redlined_clause,
+                        crr.diff_json,
                         crr.high_count,
                         crr.medium_count,
                         crr.low_count,
@@ -355,7 +358,7 @@ def get_risk_retrieval(
                         crr.failed_count,
                         crr.created_at
                     FROM {TABLE_NAME} AS crr
-                    JOIN public.documents AS d
+                    LEFT JOIN public.documents AS d
                       ON d.id::text = crr.document_id::text
                     {where_clause}
                     ORDER BY crr.created_at DESC NULLS LAST, crr.id

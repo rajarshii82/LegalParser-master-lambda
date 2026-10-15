@@ -36,6 +36,25 @@ CORS_ORIGIN_REGEX = os.getenv(
     "CORS_ORIGIN_REGEX",
     r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
 )
+ROLE_FLAG_COLUMN_NAMES = (
+    "mutual",
+    "discloser",
+    "recipient",
+    "customer",
+    "service_provider",
+    "vendor",
+    "supplier",
+    "buyer",
+)
+ROLE_DISPLAY_NAMES = {
+    "discloser": "disclosure",
+}
+CONTRACT_TYPE_PERSISTENCE_ALIASES = {
+    "VENDOR_AGREEMENT": "VENDOR",
+}
+JURISDICTION_PERSISTENCE_ALIASES = {
+    "CA_GENERAL": "CANADA_COMMON_LAW",
+}
 
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
@@ -179,6 +198,24 @@ class ContractMetadataRequest(BaseModel):
                 roles.append(cleaned)
         return ", ".join(roles) if roles else None
 
+    def normalized_contract_type(self) -> str | None:
+        if self.contractType is None:
+            return None
+        contract_type = self.contractType.strip()
+        return CONTRACT_TYPE_PERSISTENCE_ALIASES.get(
+            contract_type.upper(),
+            contract_type,
+        )
+
+    def normalized_jurisdiction(self) -> str | None:
+        if self.jurisdiction is None:
+            return None
+        jurisdiction = self.jurisdiction.strip()
+        return JURISDICTION_PERSISTENCE_ALIASES.get(
+            jurisdiction.upper(),
+            jurisdiction,
+        )
+
 
 class ContractMetadataResponse(BaseModel):
     contractType: str | None
@@ -314,7 +351,7 @@ def _documents_columns(cursor: psycopg.Cursor) -> dict[str, str]:
     }
 
 
-def _contract_metadata_columns(cursor: psycopg.Cursor) -> dict[str, str | None]:
+def _contract_metadata_columns(cursor: psycopg.Cursor) -> dict[str, Any]:
     columns = _table_columns(cursor, "contract_metadata")
     if not columns:
         raise HTTPException(
@@ -357,13 +394,18 @@ def _contract_metadata_columns(cursor: psycopg.Cursor) -> dict[str, str | None]:
             columns,
             ("role", "parties", "party_role", "user_role", "contract_role"),
         ),
+        "role_flags": {
+            column_name: column_name
+            for column_name in ROLE_FLAG_COLUMN_NAMES
+            if column_name in columns
+        },
         "updated_at": _optional_column(columns, ("updated_at", "updatedAt")),
     }
     logger.info("contract_metadata column mapping resolved | columns=%s", column_names)
     return column_names
 
 
-def _where_clause(column_names: dict[str, str | None]) -> str:
+def _where_clause(column_names: dict[str, Any]) -> str:
     return (
         f"{_quote_identifier(column_names['document_id'])}::text = %s "
         f"AND {_quote_identifier(column_names['project_id'])}::text = %s "
@@ -394,8 +436,10 @@ def _update_document_status(
     if request.status is None:
         return 0
 
-    column_names = _documents_columns(cursor)
     status_value = request.status.strip()
+    if status_value.upper() == "USER_CONFIRMED":
+        status_value = "USER_CONFIRMED"
+    column_names = _documents_columns(cursor)
     logger.info(
         "Updating document status | doc_id=%s project_id=%s file_name=%s status=%s",
         request.docId,
@@ -432,10 +476,26 @@ def _update_document_status(
     return updated_rows
 
 
+def _roles_from_flag_columns(
+    role_flag_names: list[str],
+    role_flag_values: tuple[Any, ...],
+) -> str | None:
+    roles: list[str] = []
+    for role_name, value in zip(role_flag_names, role_flag_values):
+        if value is None:
+            continue
+        party_name = str(value).strip()
+        if not party_name:
+            continue
+        role_label = ROLE_DISPLAY_NAMES.get(role_name, role_name)
+        roles.append(f"{party_name} - {role_label}")
+    return ", ".join(roles) if roles else None
+
+
 def _read_metadata(
     cursor: psycopg.Cursor,
     request: ContractMetadataRequest,
-    column_names: dict[str, str | None],
+    column_names: dict[str, Any],
 ) -> ContractMetadataResponse:
     logger.info(
         "Reading contract metadata | doc_id=%s project_id=%s file_name=%s",
@@ -448,12 +508,24 @@ def _read_metadata(
         if column_names["role"] is not None
         else "NULL"
     )
+    role_flags: dict[str, str] = column_names.get("role_flags", {})
+    role_flag_names = list(role_flags.keys())
+    role_flag_selects = [
+        f"{_quote_identifier(column_name)}"
+        for column_name in role_flags.values()
+    ]
+    optional_role_flag_select = (
+        ",\n            " + ",\n            ".join(role_flag_selects)
+        if role_flag_selects
+        else ""
+    )
     cursor.execute(
         f"""
         SELECT
             {_quote_identifier(column_names['contract_type'])},
             {_quote_identifier(column_names['jurisdiction'])},
             {role_select}
+            {optional_role_flag_select}
         FROM contract_metadata
         WHERE {_where_clause(column_names)}
         LIMIT 1;
@@ -471,10 +543,11 @@ def _read_metadata(
         )
         raise HTTPException(status_code=404, detail="Contract metadata not found")
 
+    flag_roles = _roles_from_flag_columns(role_flag_names, tuple(row[3:]))
     response = ContractMetadataResponse(
         contractType=str(row[0]) if row[0] is not None else None,
         jurisdiction=str(row[1]) if row[1] is not None else None,
-        role=str(row[2]) if row[2] is not None else None,
+        role=flag_roles or (str(row[2]) if row[2] is not None else None),
     )
     logger.info(
         "Contract metadata read succeeded | doc_id=%s project_id=%s file_name=%s "
@@ -490,7 +563,7 @@ def _read_metadata(
 def _update_metadata(
     cursor: psycopg.Cursor,
     request: ContractMetadataRequest,
-    column_names: dict[str, str | None],
+    column_names: dict[str, Any],
 ) -> ContractMetadataResponse:
     assignments: list[str] = []
     values: list[str] = []
@@ -498,11 +571,11 @@ def _update_metadata(
     role_value = request.normalized_role()
     if request.contractType is not None:
         assignments.append(f"{_quote_identifier(column_names['contract_type'])} = %s")
-        values.append(request.contractType.strip())
+        values.append(request.normalized_contract_type())
         updated_fields.append("contractType")
     if request.jurisdiction is not None:
         assignments.append(f"{_quote_identifier(column_names['jurisdiction'])} = %s")
-        values.append(request.jurisdiction.strip())
+        values.append(request.normalized_jurisdiction())
         updated_fields.append("jurisdiction")
     if (
         role_value is not None

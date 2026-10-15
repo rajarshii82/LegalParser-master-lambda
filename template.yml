@@ -218,6 +218,44 @@ Resources:
             Auth:
               Authorizer: CognitoAuthorizer
 
+  ContractExecutiveReviewRetrievalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/ContractExecutiveReviewRetrieval
+      Runtime: python3.11
+      Handler: ContractExecutiveReviewRetrieval.handler
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          POSTGRES_URL: !Ref PostgresUrl
+          CORS_ORIGINS: !Ref CorsOrigins
+      Events:
+        ContractExecutiveReviewRetrievalGetCamel:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /contractExecutiveReviewRetrieval
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ContractExecutiveReviewRetrievalGetPascal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /ContractExecutiveReviewRetrieval
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ContractExecutiveReviewRetrievalGetKebab:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LegalParserHttpApi
+            Path: /contract-executive-review-retrieval
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+
   ConnectLambdaIntegration:
     Type: AWS::ApiGatewayV2::Integration
     Properties:
@@ -586,6 +624,8 @@ Outputs:
     Value: !Ref ContractMetadataUserConfirmationFunction
   RiskRetrievalFunctionName:
     Value: !Ref RiskRetrievalFunction
+  ContractExecutiveReviewRetrievalFunctionName:
+    Value: !Ref ContractExecutiveReviewRetrievalFunction
   ProjectStructureMaintenanceFunctionName:
     Value: !Ref ProjectStructureMaintenanceFunction
   UploadValidationFunctionName:
